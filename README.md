@@ -28,7 +28,7 @@ msgspec 0.23.0 and the `json` module of the standard library. All of them were c
 is `bytes` where nothing else is said.
 
 The numbers are best cases, not averages. Those about files and in the tables come from the fastest round of two or
-three runs, the others from two runs, and the search, the integers of 40 digits and the efficiency cores from one. Runs
+three runs, the others from two runs, and the search, the single kinds of values and the efficiency cores from one. Runs
 were repeated when other programs used the same core, or three or more cores in all, or when the core ran at less than
 3.1 of its 4.7 GHz on average. (In the runs that count it ran at 3.1 to 4.1 GHz.) In a second measurement of the 28
 tests of the two tables and the six other files, the lead over orjson differed by 3% in the median and by 21% at most.
@@ -64,6 +64,11 @@ geometric mean), and lost two (“messages one emoji”, where ssrjson was 2% fa
 faster). Given `str`, it was the fastest on 44, with up to 2.9 times the speed (1.4 times in the geometric mean), tied
 with braced or ssrjson on three (“one line one é”, “one line russian” and “columns”) and lost one (“base64 1 MB”, where
 braced was 3% faster).
+
+**One kind of value at a time** (`benchmarks/micro.py`): on lists and objects with values of a single kind, jetjson was
+the fastest in 20 of 23 tests, with up to 2.6 times the speed of the best of the others. It lost with integers of about
+40 digits (ssrjson was 95% faster), strings of 1 to 15 characters that are all different (braced was 21% faster) and
+floats with 15 to 17 digits (braced was 2% faster).
 
 **The same file over and over** (`benchmarks/documents.py`). This is how JSON parsers are usually compared, but it
 flatters jetjson, which then knows every object layout in advance:
