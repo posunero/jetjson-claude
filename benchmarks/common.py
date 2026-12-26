@@ -33,6 +33,8 @@ def pin_to_core(cpu):
         h = k.GetCurrentProcess()
         k.SetProcessAffinityMask(h, 1 << cpu)
         k.SetPriorityClass(h, 0x80)
+        k.SetProcessInformation.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+        k.SetProcessInformation(h, 4, (ctypes.c_uint32 * 3)(1, 1, 0), 12)  # no power throttling, which Windows likes for programs in the background
     elif hasattr(__import__("os"), "sched_setaffinity"):
         import os
 

@@ -54,7 +54,7 @@ KINDS = {
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--libs", default="jetjson,orjson,ssrjson,jiter,msgspec")
+    ap.add_argument("--libs", default="jetjson,braced,orjson,ssrjson,fastsimdjson,jiter,msgspec")
     ap.add_argument("--only")
     ap.add_argument("--seconds", type=float, default=0.35)
     ap.add_argument("--cpu", type=int, default=4)
@@ -62,8 +62,8 @@ if __name__ == "__main__":
     pin_to_core(a.cpu)
     fns = {n: f for n in a.libs.split(",") if (f := load_library(n))}
     if len(fns) < 2:
-        sys.exit("install other libraries to compare with: pip install orjson ssrjson jiter msgspec")
-    print(f"Python {sys.version.split()[0]}; best MB/s\n{'':16}" + "".join(f"{n:>10}" for n in fns) + "   vs orjson   vs best rival")
+        sys.exit("install other libraries to compare with: pip install braced orjson ssrjson fastsimdjson jiter msgspec")
+    print(f"Python {sys.version.split()[0]}; best MB/s\n{'':16}" + "".join(f"{n[:9]:>10}" for n in fns) + "   vs orjson   vs best rival")
     logs, pc = [], time.perf_counter_ns
     for kind in a.only.split(",") if a.only else KINDS:
         docs = []

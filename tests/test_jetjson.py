@@ -6,6 +6,7 @@ import functools
 import gc
 import importlib.util
 import io
+import itertools
 import json
 import math
 import operator
@@ -205,6 +206,15 @@ def test_short_strings_are_not_kept_after_a_big_document():
     loads("[" + " " * 2_000_000 + "]")
     assert sys.getrefcount(s) == count - 1
     assert loads('["qz", "", "a", "qz"]') == ["qz", "", "a", "qz"]
+
+
+def test_longer_texts_are_not_kept_after_a_big_document_either():
+    s = loads('["completed yesterday"]')[0]
+    count = sys.getrefcount(s)
+    assert loads('["completed yesterday"]')[0] is s
+    loads("[" + " " * 2_000_000 + "]")
+    assert sys.getrefcount(s) == count - 1
+    assert loads('["completed yesterday"]') == [s]
 
 
 def test_nothing_is_kept_after_a_huge_document():
@@ -781,6 +791,24 @@ def test_huge_strings(letters):
             del got
 
 
+@pytest.mark.parametrize("broken", [b"\xc3", b"\xe6\x97", b"\xf0\x9f\x98", b"\x80", b"\xc0\xaf", b"\xed\xa0\x80", b"\xf4\x90\x80\x80", b"\n", b"\\x", b"\\u12x4"])
+def test_mistakes_in_huge_texts(broken):
+    """Such texts are decoded in pieces: see text_in_pieces() in _core.c."""
+    r = random.Random(broken)
+    for letters in "a日", "é", "abc def 😀":
+        text = "".join(r.choices(letters, k=999)) + "\\n"
+        text = (text * (900_000 // len(text.encode()))).encode()
+        assert same_string(loads(b'"' + text + b'"'), json.loads(b'"' + text + b'"'))
+        for _ in range(8):
+            at = r.randrange(len(text)) if r.random() < 0.7 else r.randrange(100) * 8128 + r.randrange(-40, 40)
+            at = min(max(at, 0), len(text))
+            while text[at : at + 1] and text[at] & 0xC0 == 0x80:    # not inside another character
+                at += 1
+            for data in b'"' + text[:at] + broken + text[at:] + b'"', b'"' + text + broken + b'"', b'"' + text + broken:
+                with pytest.raises(JSONDecodeError):
+                    loads(data)
+
+
 ESCAPES = str.maketrans({"\n": "\\n", '"': '\\"', "\\": "\\\\", "/": "\\/", "\t": "\\t", "\r": "\\r", "\b": "\\b", "\f": "\\f"})
 
 
@@ -845,6 +873,84 @@ def test_random_escapes(seed):
     assert 1000 < rejected < 3000
 
 
+@pytest.mark.parametrize("comma", [",", ", "])
+def test_lists_of_integers(comma):
+    """They are read in blocks of 32 bytes: see int_run() in _core.c."""
+    r = random.Random(comma)
+    edges = [0, 1, 5, 6, 9, 10, 99, 100, 255, 256, 257, 999, 1000, 1023, 1024, 1025, 9999, 10**4, 10**5 - 1, 10**6 - 1, 10**7 - 1, 10**7, 10**8 - 1, 10**8, 2**30 - 1, 2**30, 2**64]
+    for new in (lambda: r.randrange(10), lambda: r.randrange(256), lambda: r.randrange(-128, 128), lambda: r.randrange(10 ** r.randrange(1, 11)), lambda: r.choice([1, -1]) * r.choice(edges)):
+        for n in *range(1, 70), 300, 5000, 20_000:
+            want = [new() for _ in range(n)]
+            text = "[" + comma.join(map(str, want)) + "]"
+            for data in text, text.encode(), '["ж",' + text + "]", '{"a":' + text + ',"b":' + text + "}":
+                assert identical(loads(data), json.loads(data))
+
+
+@pytest.mark.parametrize("digits", [1, 2, 3, 4, 5, 8])
+@pytest.mark.parametrize("comma", [",", ", "])
+def test_anything_else_in_a_list_of_integers(comma, digits):
+    odd = ["-0", "-1", "-7", "-", "--1", "00", "01", "-01", "0", "+1", "1.5", "-2.5e3", "1e2", "", " ", " 7", "7 ", "  7", "\t7", "7\n", "null", "true", "fals", '"x"', "[1]", "[]", "{}", "123456789",
+           "-123456789", "12345678901", "1" * 30, "0x1", "1_0", "1]", "]", "]1", "1}", "1:", "\0", "\u0663", "1/", ",", "1,", ",1", "1 1", "1, 1", "1 ,1"]
+    numbers = [str(10 ** (digits - 1) + i % 9) for i in range(40)]
+    for token in odd:
+        for at in range(40):
+            text = "[" + comma.join([*numbers[:at], token, *numbers[at + 1 :]]) + "]"
+            check(loads, text.encode(), "bytes")
+            check(loads, text, "str")
+    text = "[[" + comma.join(numbers) + "],1]"
+    for end in range(len(text)):
+        with pytest.raises(JSONDecodeError):
+            loads(text[:end])
+
+
+@pytest.mark.parametrize("comma", [",", ", "])
+def test_lists_of_true_false_and_null(comma):
+    """They are read in blocks as well: see literal_run() in _core.c."""
+    names = {"true": True, "false": False, "null": None}
+    for n in range(1, 7):
+        for some in itertools.product(names, repeat=n):
+            for before in range(0, 34, 1 if n < 5 else 7):
+                text = "[" + " " * before + comma.join(some) + "]"
+                assert loads(text) == [names[x] for x in some]
+    r = random.Random(comma)
+    for n in *range(7, 70), 300, 5000, 20_000:
+        some = r.choices(list(names), k=n)
+        for data in "[" + comma.join(some) + "]", ("[" + comma.join(some) + "]").encode(), '["ж",[' + comma.join(some) + "],1]":
+            assert identical(loads(data), json.loads(data))
+    odd = ["tru", "truE", "trie", "fals", "falsf", "fulse", "nul", "nall", "nulll", "nil", " true", "true ", "  null", "null\n", "truefalse", "true false", "", "1", "-2.5", '"true"', "[true]", "[]", "{}", "True", "None",
+           "NaN", "\0", "t", "n", "true]", "]", "false}", "null:", "ж", "tr\u0436e", "true,", ",true", "/"]
+    for token in odd:
+        for at in range(30):
+            some = r.choices(list(names), k=30)
+            text = "[" + comma.join([*some[:at], token, *some[at + 1 :]]) + "]"
+            check(loads, text.encode(), "bytes")
+            check(loads, text, "str")
+    for sign in '1-"[],:tx\0\t\n ':       # instead of the space, or in addition
+        for at in range(1, 30):
+            text = "[" + comma.join(some[:at]) + "," + sign + comma.join(some[at:]) + "]"
+            check(loads, text.encode(), "bytes")
+    text = "[[" + comma.join(some) + "],1]"
+    for end in range(len(text)):
+        with pytest.raises(JSONDecodeError):
+            loads(text[:end])
+
+
+def test_texts_that_come_again():
+    """Those of 8 to 31 characters may be shared: see known_str() in _core.c."""
+    r = random.Random(8)
+    for n in range(6, 36):
+        text = "".join(r.choices("abcdefgh", k=n))
+        texts = [text, text[:-1], text + "z", *(text[:i] + "X" + text[i + 1 :] for i in range(n))]     # many have the same beginning and end
+        for share in 1, 4, len(texts):
+            rows = [{"status": t, "tags": [t, texts[i % share]], "n": i} for i, t in enumerate(r.choices(texts[:share], k=400))]
+            for data in json.dumps(rows), json.dumps(rows).encode(), json.dumps([*rows, "ж"], ensure_ascii=False):
+                got = loads(data)
+                assert identical(got[:400], rows) and all(same_string(a["status"], b["status"]) for a, b in zip(got, rows))
+                del got
+    rows = loads('[{"s":"completed"},{"s":"completed"},{"s":"completed"}]')
+    assert rows[0]["s"] is rows[2]["s"]
+
+
 def test_floats_round_correctly():
     r = random.Random(11)
     for _ in range(60000):
@@ -887,9 +993,12 @@ def test_unexecuted_module_object():
     assert loads("[1]") == [1]
 
 
-@pytest.mark.parametrize("text", [json.dumps(RECORDS[:3]), json.dumps([{"ключ номер один длинный": i, "k" * 40: [i]} for i in range(4)], ensure_ascii=False), '{"a":{"b":[1.5,"xyzxyzxyzxyz"]},"a":2}', '["\\u00e9\\n", "日本"]'])
+@pytest.mark.parametrize("text", [json.dumps(RECORDS[:3]), json.dumps([{"ключ номер один длинный": i, "k" * 40: [i]} for i in range(4)], ensure_ascii=False), '{"a":{"b":[1.5,"xyzxyzxyzxyz"]},"a":2}', '["\\u00e9\\n", "日本"]',
+                                  json.dumps([*range(2000, 2100), *range(-50_000, -49_900)]), json.dumps([{"state": "waiting for %d" % (i % 3)} for i in range(9)])])
 def test_out_of_memory(text):
     capi = pytest.importorskip("_testcapi")
+    gc.collect()
+    blocks = sys.getallocatedblocks()
     for data in (text, text.encode()):
         want, failed = json.loads(text), 0
         for warm in (0, 1, 3):
@@ -907,6 +1016,10 @@ def test_out_of_memory(text):
                 assert got == want
                 assert loads(data) == want
         assert failed
+    del want, got
+    _core._clear_cache()
+    gc.collect()
+    assert sys.getallocatedblocks() - blocks < 50       # nothing is left of the failed attempts
 
 
 EVICTION = RAW_HASH + """

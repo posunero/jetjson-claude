@@ -1,6 +1,6 @@
 """Look for documents that another library parses faster.
 
-    python benchmarks/search.py [--shapes 200] [--seed 1] [--libs jetjson,orjson,ssrjson,msgspec,jiter]
+    python benchmarks/search.py [--shapes 200] [--seed 1] [--libs jetjson,braced,orjson,...]
 
 Makes up document shapes at random (how many keys, how regular the objects are, kinds of values, alphabets,
 spacing, size, str or bytes) and documents of each shape until there are 700 KB of them (a single one if it is that
@@ -138,14 +138,14 @@ def main():
     ap.add_argument("--shapes", type=int, default=200)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--only", help="comma-separated numbers of shapes")
-    ap.add_argument("--libs", default="jetjson,orjson,ssrjson,msgspec,jiter")
+    ap.add_argument("--libs", default="jetjson,braced,orjson,ssrjson,fastsimdjson,jiter,msgspec")
     ap.add_argument("--show", type=int, default=25)
     ap.add_argument("--cpu", type=int, default=4)
     a = ap.parse_args()
     pin_to_core(a.cpu)
     libs = {n: f for n in a.libs.split(",") if (f := load_library(n)) is not None}
     if len(libs) < 2:
-        sys.exit("install other libraries to compare with: pip install orjson ssrjson jiter msgspec")
+        sys.exit("install other libraries to compare with: pip install braced orjson ssrjson fastsimdjson jiter msgspec")
     for_str = dict(libs)
     if "jiter" in libs:  # takes bytes only
         for_str["jiter"] = lambda d, jiter=libs["jiter"]: jiter(d.encode())

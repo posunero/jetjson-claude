@@ -115,7 +115,9 @@ class Gen:
 
     def new_pool(self):
         r = self.r
+        self.words = []
         self.keys = [self.key() for _ in range(r.choice([3, 8, 40, 200]))]
+        self.words = [self.string() for _ in range(6)] + ["".join(r.choices(self.ALPHABETS[0], k=r.randrange(7, 33))) for _ in range(6)]
         if r.random() < 0.3:  # names that differ only in their real characters, not in their image
             for _ in range(r.choice([1, 3])):
                 k = "".join(r.choices(r.choice(self.ALPHABETS[:5]) + r.choice(self.ALPHABETS[2:5]), k=r.choice([1, 2, 3, 5, 8, 12, 16, 20, 30, 33, 40, 70])))
@@ -137,6 +139,8 @@ class Gen:
     def string(self):
         r = self.r
         x = r.random()
+        if x < 0.1 and self.words:  # texts that come again
+            return r.choice(self.words)
         n = r.randrange(0, 12) if x < 0.4 else r.randrange(0, 80) if x < 0.95 else r.randrange(80, 700) if x < 0.997 else r.randrange(700, 12000)
         s = "".join(r.choices(self.ALPHABETS[0] if r.random() < 0.6 else r.choice(self.ALPHABETS), k=n))
         if s and r.random() < 0.3:  # one odd character at a random place: lands on every SIMD offset
@@ -196,6 +200,14 @@ class Gen:
             return ("l", r.choice(["true", "false", "null"]))
         if x < 0.72:
             n = r.choice([0, 1, 1, 2, 2, 3, 5, 10])
+            if r.random() < 0.15:  # integers: the parser reads them in blocks
+                lo, hi = r.choice([(0, 10), (0, 256), (0, 1100), (-128, 128), (0, 10**5), (-(10**9), 10**9)])
+                numbers = [("n", str(r.randrange(lo, hi))) for _ in range(r.choice([3, 5, 9, 17, 40]))]
+                if r.random() < 0.3:  # and these as well
+                    numbers = [("l", r.choice(["true", "false", "null"])) for _ in numbers]
+                if r.random() < 0.3:
+                    numbers[r.randrange(len(numbers))] = self.value(0)
+                return ("a", numbers)
             if r.random() < 0.5:  # records: consecutive objects with one layout
                 ks = r.choice(self.layouts)
                 return ("a", [self.obj(depth - 1, ks) for _ in range(n)])

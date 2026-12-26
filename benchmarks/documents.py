@@ -24,7 +24,7 @@ from common import load_library, pin_to_core  # noqa: E402
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("files", nargs="+")
-    ap.add_argument("--libs", default="jetjson,orjson,ssrjson,jiter,msgspec,ujson,json")
+    ap.add_argument("--libs", default="jetjson,braced,orjson,ssrjson,fastsimdjson,jiter,msgspec,json")
     ap.add_argument("--seconds", type=float, default=0.5, help="time per file and library")
     ap.add_argument("--str", action="store_true")
     ap.add_argument("--nogc", action="store_true")

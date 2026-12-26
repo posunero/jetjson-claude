@@ -128,7 +128,7 @@ def run(fn, docs, mode):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--libs", default="jetjson,orjson,ssrjson,jiter,msgspec")
+    ap.add_argument("--libs", default="jetjson,braced,orjson,ssrjson,fastsimdjson,jiter,msgspec,json")
     ap.add_argument("--only")
     ap.add_argument("--docs", type=int, default=600, help="different documents per scenario")
     ap.add_argument("--seconds", type=float, default=0.8, help="time per scenario and library")
@@ -149,7 +149,7 @@ if __name__ == "__main__":
         gc.disable()
     names = a.only.split(",") if a.only else [*GENERATORS, *MODES]
     print(f"Python {sys.version.split()[0]}, {'str' if a.str else 'bytes'}, gc {'off' if a.nogc else 'on'}; best MB/s, higher is better")
-    print(f"{'':12}{'avg bytes':>10}" + "".join(f"{n:>10}" for n in fns) + "   jetjson vs best rival")
+    print(f"{'':12}{'avg bytes':>10}" + "".join(f"{n[:9]:>10}" for n in fns) + "   jetjson vs best rival")
     for name in names:
         make = GENERATORS.get(name, GENERATORS["records"])
         count = a.docs * 12 if name == "new-schema" else a.docs  # small documents: more of them

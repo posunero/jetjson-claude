@@ -157,7 +157,7 @@ KINDS = {
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--libs", default="jetjson,orjson,ssrjson,jiter,msgspec")
+    ap.add_argument("--libs", default="jetjson,braced,orjson,ssrjson,fastsimdjson,jiter,msgspec")
     ap.add_argument("--only")
     ap.add_argument("--str", action="store_true", help="parse str instead of bytes")
     ap.add_argument("--seconds", type=float, default=0.4, help="time per kind and library")
@@ -172,7 +172,7 @@ if __name__ == "__main__":
             except TypeError:  # takes bytes only
                 fns[n] = lambda d, fn=fn: fn(d.encode())
     print(f"Python {sys.version.split()[0]}, {'str' if a.str else 'bytes'}; MB/s, higher is better")
-    print(f"{'':20}" + "".join(f"{n:>10}" for n in fns) + "   jetjson vs best rival")
+    print(f"{'':20}" + "".join(f"{n[:9]:>10}" for n in fns) + "   jetjson vs best rival")
     leads, pc = [], time.perf_counter_ns
     for kind in a.only.split(",") if a.only else KINDS:
         docs, size = [], 0

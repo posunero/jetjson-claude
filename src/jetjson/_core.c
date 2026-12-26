@@ -63,6 +63,7 @@
 #  define INLINE static __forceinline
 #  define NOINLINE static __declspec(noinline)
 INLINE uint32_t ctz32(uint32_t x) { return _tzcnt_u32(x); }
+INLINE uint32_t ctz64(uint64_t x) { return (uint32_t)_tzcnt_u64(x); }
 INLINE uint32_t clz64(uint64_t x) { return (uint32_t)_lzcnt_u64(x); }
 INLINE uint64_t mul128(uint64_t a, uint64_t b, uint64_t *hi) { return _umul128(a, b, hi); }
 #else
@@ -72,6 +73,7 @@ INLINE uint64_t mul128(uint64_t a, uint64_t b, uint64_t *hi) { return _umul128(a
 #  define INLINE static inline __attribute__((always_inline))
 #  define NOINLINE static __attribute__((noinline))
 INLINE uint32_t ctz32(uint32_t x) { return (uint32_t)__builtin_ctz(x); }
+INLINE uint32_t ctz64(uint64_t x) { return (uint32_t)__builtin_ctzll(x); }
 INLINE uint32_t clz64(uint64_t x) { return (uint32_t)__builtin_clzll(x); }
 INLINE uint64_t mul128(uint64_t a, uint64_t b, uint64_t *hi)
 {
@@ -101,6 +103,7 @@ INLINE uint64_t load_u64(const void *p) { uint64_t v; memcpy(&v, p, 8); return v
 #define ASIDE_BITS 10
 #define UNION_LIMIT 512
 #define SMALLSTR_BITS 9
+#define KNOWN_BITS 9
 #define PAD 64                  /* readable bytes required after (and before) the text */
 #define KEEP_BYTES (1 << 20)    /* scratch buffers larger than this are not kept between calls ... */
 #define KEEP_IMAGE (4 << 20)    /* ... but images are: getting new memory takes longer than filling it. See image_of() */
@@ -122,6 +125,9 @@ typedef struct {
 typedef struct {
     Node *first;                /* first key of the last one that followed a learned layout */
     Union *fields;              /* for the others; NULL if there were none */
+    int8_t luck;                /* texts here: how often they turned out to be known, see known_str(), ... */
+    uint8_t failures;           /* ... how often in a row that was not worth it, ... */
+    uint16_t skip;              /* ... and for how many of the next ones not to look */
 } Hint;
 
 /* A key, either as a step in a learned layout or just remembered in KEYS.  The first cache line holds
@@ -140,10 +146,9 @@ struct Node {
     uint8_t *full;              /* the whole text; == text if it can never outgrow it.  Never moves. */
     uint64_t hash;              /* raw_hash() of the name as written */
     uint32_t name_len;
-    uint32_t depth;             /* number of keys up to and including this one */
-    const uint8_t *chars;       /* non-ASCII names from an image, see image_of(): the real characters ... */
-    uint32_t kind;              /* ... of this many bytes each.  0 for all other names */
-    uint32_t unused;
+    uint16_t depth;             /* number of keys up to and including this one */
+    uint16_t kind;              /* non-ASCII names from an image, see image_of(): bytes per character.  0 for all others */
+    const uint8_t *chars;       /* ... and the real characters */
 };
 _Static_assert(sizeof(Node) == 128 && offsetof(Node, child.fields) == 64, "the hot half of a Node is one cache line");
 
@@ -202,6 +207,7 @@ typedef struct {
     uint32_t glue_len;          /* 0 if that is not known, or too long to predict */
     size_t nkeys;               /* used entries of G.keys */
     BigInt *big;                /* to convert at the end */
+    PyObject **top;             /* the value stack after int_run() */
 } Parser;
 
 static struct {
@@ -257,6 +263,8 @@ static Node GENERIC;            /* stands for "this object left the learned layo
 static Node DICTIONARY;         /* the same, and "it is of no use to look for its keys": see one_time_key() */
 static Frame FRAMES[MAX_DEPTH + 2];
 static SmallStr SMALL[1 << SMALLSTR_BITS];
+static _Alignas(32) uint8_t KNOWN_TEXT[1 << KNOWN_BITS][32];     /* zero padded */
+static PyObject *KNOWN_STR[1 << KNOWN_BITS];
 static Node KEYS[1 << KEYS_BITS][2];        /* keys by raw_hash() */
 static uint64_t KEYS_HASH[1 << KEYS_BITS][2];   /* their hashes once more, to rule out most others quickly */
 static uint8_t KEYS_LAST[1 << KEYS_BITS];   /* which of the two was used last */
@@ -587,6 +595,9 @@ INLINE V quote_or_slash(V v)
     return _mm256_cmpeq_epi8(v, _mm256_shuffle_epi8(ROW(-1, -1, '"', -1, -1, -1, -1, -1, -1, -1, -1, -1, '\\', -1, -1, -1), v));
 }
 
+/* v moved up by k < 16 bytes, with the last ones of the block before it coming in. */
+#define MOVED_UP(v, before, k) _mm256_alignr_epi8(v, _mm256_permute2x128_si256(before, v, 0x21), 16 - (k))
+
 /* Nonzero where v is not valid UTF-8, given the 32 bytes before it.  This is the lookup algorithm of
    Keiser and Lemire, "Validating UTF-8 In Less Than One Instruction Per Byte" (2021): each bit stands for
    one kind of error, which exists if the three nibble lookups agree on it. */
@@ -874,14 +885,19 @@ NOINLINE PyObject *utf8_long(const uint8_t *s, size_t n, size_t width, int plain
     return str;
 }
 
+/* How many bytes per character a string takes.  That depends on its greatest lead byte: from F0 on 4, from C4 on 2. */
+INLINE size_t utf8_width(V top)
+{
+    return eq_mask(_mm256_max_epu8(top, _mm256_set1_epi8((char)0xF0)), top) != 0 ? 4
+         : eq_mask(_mm256_max_epu8(top, _mm256_set1_epi8((char)0xC4)), top) != 0 ? 2 : 1;
+}
+
 /* The string for n > 0 bytes of valid UTF-8 with at least one non-ASCII byte.  The bytes next to the text must be ASCII,
    and 32 after it must be readable.  `top` has the greatest bytes, and `plain` tells whether there are long stretches of
    ASCII. */
 INLINE PyObject *utf8_new(const uint8_t *s, size_t n, V top, int plain)
 {
-    /* the greatest lead byte tells how many bytes per character the string will take: from F0 on 4, from C4 on 2 */
-    size_t width = eq_mask(_mm256_max_epu8(top, _mm256_set1_epi8((char)0xF0)), top) != 0 ? 4
-                 : eq_mask(_mm256_max_epu8(top, _mm256_set1_epi8((char)0xC4)), top) != 0 ? 2 : 1;
+    size_t width = utf8_width(top);
     if (UNLIKELY(n * width > LONG_TEXT)) {
         return utf8_long(s, n, width, plain);
     }
@@ -1431,11 +1447,9 @@ INLINE const uint8_t *measure(const uint8_t *s, const int image, size_t *escapes
         V v = load32(p);
         uint32_t slash = eq_mask(v, _mm256_set1_epi8('\\')), quote = eq_mask(v, _mm256_set1_epi8('"')), top = (uint32_t)_mm256_movemask_epi8(v);
         uint32_t control = (uint32_t)_mm256_movemask_epi8(_mm256_cmpgt_epi8(_mm256_set1_epi8(0x20), v)) & ~top;
-        uint32_t begins = 0, escaped = 0, known = 0;
-        if ((slash | carry) != 0) {
-            find_escapes(slash, &carry, &begins, &escaped);
-            unescaped(v, &known);
-        }
+        uint32_t begins, escaped, known;            /* always: whether there are any is hard to predict */
+        find_escapes(slash, &carry, &begins, &escaped);
+        unescaped(v, &known);
         uint32_t stop = (quote & ~escaped) | control, text = ~stop & (stop - 1);    /* text: the bytes before the stop */
         if (UNLIKELY((escaped & ~known & (text | (stop & (0 - stop)))) != 0)) {
             return NULL;
@@ -1709,9 +1723,6 @@ NOINLINE PyObject *image_string(Parser *ps, const uint8_t *s, const uint8_t *spe
     return LIKELY(!restart) ? str : kind == 1 ? image_escaped(ps, s, pp, 1, 4, &restart) : image_escaped(ps, s, pp, 2, 4, &restart);
 }
 
-/* v moved up by k < 16 bytes, with the last ones of the block before it coming in. */
-#define MOVED_UP(v, before, k) _mm256_alignr_epi8(v, _mm256_permute2x128_si256(before, v, 0x21), 16 - (k))
-
 /* Make room for more characters at d in G.units, and spread out the 2-byte units that are there to 4 bytes if `widen`.
    Returns the new d, or NULL with an exception. */
 NOINLINE uint8_t *units_room(uint8_t *d, int widen)
@@ -1864,8 +1875,94 @@ INLINE uint8_t *undo_escapes(uint8_t *d, V v, uint32_t slash, uint32_t text, uin
     return pack_bytes(d, v, ~begins & text);
 }
 
-/* string_simple() for longer strings.  It measures them first, so nothing has to grow, and if the text is ASCII, it goes
-   right into the new string. */
+#define PIECE 8192
+
+/* The string for the UTF-8 text from s to e, in which there are `escapes` escapes like \\n but no others.  Undoes them and
+   decodes the text piece by piece, so that only the new string is not in the fast caches.  Returns NULL without an
+   exception if the text is not valid. */
+static PyObject *text_in_pieces(const uint8_t *s, const uint8_t *e, size_t escapes)
+{
+    const size_t n = (size_t)(e - s), need = PAD + PIECE + PAD + 4 * (PIECE + PAD) + PAD;
+    if (UNLIKELY(G.scratch_cap < need) && grow_bytes(&G.scratch, &G.scratch_cap, need) < 0) {
+        return NULL;
+    }
+    V before = _mm256_setzero_si256(), errors = before, top = before;
+    size_t begun = 0, odd = 0;      /* characters, and bytes that are not ASCII */
+    for (size_t i = 0;; i += 32) {
+        if (_mm256_movemask_epi8(before) == 0) {
+            for (; n - i > 128 && ascii128(s + i); i += 128) {
+                begun += 128;
+            }
+        }
+        V v = load32(s + i);
+        size_t left = n - i;
+        if (left < 32) {
+            v = _mm256_and_si256(v, load32(KEEP + 32 - left));
+        }
+        errors = _mm256_or_si256(errors, utf8_errors(v, before));
+        top = _mm256_max_epu8(top, v);
+        uint32_t begins = ~(uint32_t)_mm256_movemask_epi8(_mm256_cmpgt_epi8(_mm256_set1_epi8(-64), v));
+        odd += (uint32_t)_mm_popcnt_u32((uint32_t)_mm256_movemask_epi8(v));
+        if (left < 32) {            /* ends with at least one NUL, so a cut-off character is an error */
+            begun += (uint32_t)_mm_popcnt_u32(begins & low_bits((uint32_t)left));
+            break;
+        }
+        begun += (uint32_t)_mm_popcnt_u32(begins);
+        before = v;
+    }
+    if (UNLIKELY(!_mm256_testz_si256(errors, errors))) {
+        return NULL;
+    }
+    const size_t width = utf8_width(top), chars = begun - escapes;
+    const int plain = odd < n / 32;
+    const uint32_t dense = escapes > n / 128;       /* then do not guess which blocks have some */
+    PyObject *str = PyUnicode_New((Py_ssize_t)chars, width == 1 ? 0xFF : width == 2 ? 0xFFFF : 0x10FFFF);
+    if (str == NULL) {
+        return NULL;
+    }
+    uint8_t *out = PyUnicode_DATA(str), *base = G.scratch + PAD, *aside = base + PIECE + PAD;
+    base[-1] = '"';                 /* see utf8_decode() */
+    size_t kept = 0, done = 0;      /* bytes left over from the piece before, and characters written */
+    uint32_t carry = 0;
+    while (s < e) {
+        uint8_t *d = base + kept;
+        const uint8_t *stop = (size_t)(e - s) > PIECE - PAD ? s + (PIECE - PAD) : e;
+        for (; s < stop; s += 32) {
+            V v = load32(s);
+            uint32_t slash = eq_mask(v, _mm256_set1_epi8('\\'));
+            if ((slash | carry | dense) == 0 && e - s >= 32) {
+                store32(d, v);
+                d += 32;
+            }
+            else {
+                d = undo_escapes(d, v, slash, low_bits(e - s < 32 ? (uint32_t)(e - s) : 32), &carry);
+            }
+        }
+        size_t cut = (size_t)(d - base);
+        if (s < e) {                /* keep a character that may go on in the next piece */
+            do {
+                cut--;
+            } while (cut != 0 && (int8_t)base[cut] < -64);
+        }
+        *d = '"';
+        uint8_t *to = out + done * width;
+        if (LIKELY(chars - done >= cut + 128)) {        /* it writes some more than it should */
+            done += decode_to(to, base, cut, width, plain);
+        }
+        else {
+            size_t k = decode_to(aside, base, cut, width, plain);
+            memcpy(to, aside, k * width);
+            done += k;
+        }
+        kept = (size_t)(d - base) - cut;        /* at most 4 */
+        uint32_t tail = load_u32(base + cut);
+        memcpy(base, &tail, 4);
+    }
+    return str;
+}
+
+/* string_simple() for longer strings.  It measures them first, so nothing has to grow, and the text goes right into the
+   new string. */
 NOINLINE PyObject *string_large(const uint8_t *s, int image, const uint8_t **pp)
 {
     size_t escapes;
@@ -1874,27 +1971,23 @@ NOINLINE PyObject *string_large(const uint8_t *s, int image, const uint8_t **pp)
     if (e == NULL || (image && high != 0)) {
         return NULL;
     }
-    size_t n = (size_t)(e - s) - escapes;
-    PyObject *str = NULL;
-    uint8_t *d;
-    if (high == 0) {
-        str = PyUnicode_New((Py_ssize_t)n, 0x7F);
-        if (str == NULL) {
-            return NULL;
-        }
-        d = PyUnicode_DATA(str);
+    PyObject *str;
+    if (high != 0) {
+        str = text_in_pieces(s, e, escapes);
+        *pp = e + 1;
+        return str;
     }
-    else {
-        if (G.scratch_cap < n + 4 * PAD && grow_bytes(&G.scratch, &G.scratch_cap, n + 4 * PAD) < 0) {
-            return NULL;
-        }
-        d = G.scratch + PAD;
+    str = PyUnicode_New((Py_ssize_t)((size_t)(e - s) - escapes), 0x7F);
+    if (str == NULL) {
+        return NULL;
     }
+    uint8_t *d = PyUnicode_DATA(str);
     const uint8_t *p = s;
+    const uint32_t dense = escapes > (size_t)(e - s) / 128;     /* then do not guess which blocks have some */
     for (; e - p >= 64; p += 32) {      /* what follows takes at least 16 bytes */
         V v = load32(p);
         uint32_t slash = eq_mask(v, _mm256_set1_epi8('\\'));
-        if ((slash | carry) == 0) {
+        if ((slash | carry | dense) == 0) {
             store32(d, v);
             d += 32;
         }
@@ -1909,11 +2002,6 @@ NOINLINE PyObject *string_large(const uint8_t *s, int image, const uint8_t **pp)
     }
     memcpy(d, rest, (size_t)(r - rest));
     *pp = e + 1;
-    if (high != 0) {
-        uint8_t *base = G.scratch + PAD;
-        base[-1] = base[n] = '"';       /* see utf8_decode() */
-        return utf8_str(base, n);
-    }
     return str;
 }
 
@@ -2170,9 +2258,42 @@ NOINLINE PyObject *string_long(Parser *ps, const uint8_t *s, const uint8_t **pp)
     return string_slow(ps, s, q, pp);
 }
 
-/* *pp is at the opening quote.  (Here and in the like, pp is not passed on to functions that are not inlined: the
+/* A text of 8 to 31 ASCII characters.  In some places the same few come again and again: a status, a type, the name of a
+   model.  Then it is faster to look for the string from the last time than to make and free a new one. */
+NOINLINE PyObject *known_str(const uint8_t *s, size_t n, Hint *hint)
+{
+    V text = _mm256_and_si256(load32(s), load32(KEEP + 32 - n));
+    size_t i = ((load_u64(s) ^ load_u64(s + n - 8) * 0x9E3779B97F4A7C15ull) * 0xD6E8FEB86659FD93ull) >> (64 - KNOWN_BITS);
+    V differs = _mm256_xor_si256(text, load32(KNOWN_TEXT[i]));
+    if (LIKELY(_mm256_testz_si256(differs, differs))) {
+        if (hint->luck < 12) {
+            hint->luck++;
+        }
+        else {
+            hint->failures = 0;
+        }
+        return Py_NewRef(KNOWN_STR[i]);
+    }
+    PyObject *str = short_str(s, n);
+    if (UNLIKELY(str == NULL)) {
+        return NULL;
+    }
+    PyObject *old = KNOWN_STR[i];
+    store32(KNOWN_TEXT[i], text);
+    KNOWN_STR[i] = Py_NewRef(str);
+    Py_XDECREF(old);
+    hint->luck -= 3;                /* so it only goes on where three out of four are known */
+    if (hint->luck < -12) {
+        hint->luck = -6;
+        hint->skip = (uint16_t)(120 << hint->failures);
+        hint->failures += hint->failures < 9;
+    }
+    return str;
+}
+
+/* *pp is at the opening quote.  hint is that of the place, or NULL.  (Here and in the like, pp is not passed on to functions that are not inlined: the
    caller's variable could not live in a register then.) */
-INLINE PyObject *parse_string(Parser *ps, const uint8_t **pp)
+INLINE PyObject *parse_string(Parser *ps, const uint8_t **pp, Hint *hint)
 {
     const uint8_t *s = *pp + 1, *end = s;
     uint32_t m = special_mask(load32(s));
@@ -2181,7 +2302,17 @@ INLINE PyObject *parse_string(Parser *ps, const uint8_t **pp)
         size_t n = ctz32(m);
         if (LIKELY(s[n] == '"')) {
             *pp = s + n + 1;
-            return n < 8 ? small_str(s, n) : short_str(s, n);
+            if (n < 8) {
+                return small_str(s, n);
+            }
+            if (hint == NULL) {
+                return short_str(s, n);
+            }
+            if (LIKELY(hint->skip != 0)) {
+                hint->skip--;
+                return short_str(s, n);
+            }
+            return known_str(s, n, hint);
         }
         str = string_slow(ps, s, s + n, &end);
     }
@@ -2620,8 +2751,8 @@ NOINLINE PyObject *number_long(Parser *ps, const uint8_t *p, const uint8_t **pp)
     return number_rest(ps, p, pp, n, w, k, f);
 }
 
-/* *pp is at '-' or a digit. */
-INLINE PyObject *parse_number(Parser *ps, const uint8_t **pp)
+/* *pp is at '-' or a digit.  Counts the integers in *ints, if that is not NULL. */
+INLINE PyObject *parse_number(Parser *ps, const uint8_t **pp, uint32_t *const ints)
 {
     const uint8_t *p = *pp, *stop = p;
     uint32_t neg = *p == '-';
@@ -2632,17 +2763,20 @@ INLINE PyObject *parse_number(Parser *ps, const uint8_t **pp)
     uint32_t v = (uint32_t)d[0] - '0', x1 = (uint32_t)d[1] - '0', x2 = (uint32_t)d[2] - '0';
     if (x1 > 9) {
         if (!MORE[d[1]] && v <= 9) {
+            if (ints != NULL) ++*ints;
             *pp = d + 1;
             return new_int(v, neg);
         }
     }
     else if (x2 > 9) {
         if (!MORE[d[2]] && v - 1 < 9) {
+            if (ints != NULL) ++*ints;
             *pp = d + 2;
             return new_int(v * 10 + x1, neg);
         }
     }
     else if (!MORE[d[3]] && v - 1 < 9) {
+        if (ints != NULL) ++*ints;
         *pp = d + 3;
         return new_int(v * 100 + x1 * 10 + x2, neg);
     }
@@ -2694,6 +2828,7 @@ INLINE PyObject *parse_number(Parser *ps, const uint8_t **pp)
             return obj;
         }
         if (LIKELY((c | 0x20) != 'e')) {
+            if (ints != NULL) ++*ints;
             *pp = d + n;
             return new_int(digits_value(t, n), neg);
         }
@@ -2704,6 +2839,156 @@ INLINE PyObject *parse_number(Parser *ps, const uint8_t **pp)
     }
     *pp = stop;
     return obj;
+}
+
+/* Whether an integer of up to 7 digits and a comma follow. */
+INLINE int short_integer(const uint8_t *p)
+{
+    p += *p == '-';
+    uint64_t x = load_u64(p) ^ 0x3030303030303030ull;       /* digits become 0 to 9 */
+    uint64_t other = ((x + 0x7676767676767676ull) | x) & 0x8080808080808080ull;
+    return other != 0 && p[ctz64(other) >> 3] == ',';
+}
+
+/* Pixels, token ids, quantised vectors: numbers so short that guessing their length wrong costs the CPU more than all
+   the rest.  So this looks for all the separators in a block of 32 bytes at once, and computes the numbers before them
+   without any branch on their length.
+
+   Appends integers of up to 8 digits to the value stack at vp, as long as three or more of them end within the block at p,
+   and then those that follow.  They are separated by a comma and `gap` spaces, 0 or 1.  Returns where the comma or bracket
+   after the last one is, p if there was nothing for it, or NULL if out of memory.  ps->top is the new top of the stack. */
+NOINLINE const uint8_t *int_run(Parser *ps, const uint8_t *p, PyObject **vp, uint32_t gap)
+{
+    const uint8_t *at = p;
+    const V zero = _mm256_setzero_si256();
+    uint32_t least = 3;
+    while (G.values_end - vp > 16) {
+        V v = load32(p), t = _mm256_sub_epi8(v, _mm256_set1_epi8('0')), is_digit = _mm256_cmpeq_epi8(_mm256_min_epu8(t, _mm256_set1_epi8(9)), t);
+        uint32_t digits = (uint32_t)_mm256_movemask_epi8(is_digit), commas = eq_mask(v, _mm256_set1_epi8(',')), first = digits & ~(digits << 1);
+        uint32_t spaces = eq_mask(v, _mm256_set1_epi8(' ')) & commas << 1 & (0 - gap);
+        uint32_t signs = eq_mask(v, _mm256_set1_epi8('-')) & first >> 1 & ((gap ? spaces : commas) << 1 | 1);
+        uint32_t other = ~(digits | commas | spaces | signs);
+        uint32_t ends = (commas | eq_mask(v, _mm256_set1_epi8(']'))) & (other ^ (other - 1));      /* up to the first other byte */
+        uint32_t n = (uint32_t)_mm_popcnt_u32(ends);
+        if (n < least) {
+            break;
+        }
+        uint32_t last = 63 - clz64(ends), all = (2u << last) - 1;       /* what the numbers take */
+        uint32_t two = digits & digits >> 1, four = two & two >> 2, five = four & digits >> 4, nine = four & four >> 4 & digits >> 8;
+        /* missing digits, leading zeros, and too many digits: the general route knows what to do */
+        uint32_t bad = (ends & ~(digits << 1)) | (eq_mask(t, zero) & two & first) | nine;
+        if (UNLIKELY((bad & all) != 0)) {
+            break;
+        }
+        V d = _mm256_and_si256(t, is_digit);
+        if (LIKELY(((five | signs) & all) == 0)) {
+            /* For every byte, the number that ends before it: the last digit, and the ones before it as far as there are
+               only digits in between.  Then keep those before a separator. */
+            V has2 = MOVED_UP(is_digit, zero, 2), has3 = _mm256_and_si256(has2, MOVED_UP(is_digit, zero, 3));
+            V d1 = MOVED_UP(d, zero, 1), d2 = MOVED_UP(d, zero, 2), d3 = _mm256_and_si256(has2, MOVED_UP(d, zero, 3)), d4 = _mm256_and_si256(has3, MOVED_UP(d, zero, 4));
+            const V by10 = _mm256_set1_epi16(10 << 8 | 1), by100 = _mm256_set1_epi16(100);
+            V lo = _mm256_add_epi16(_mm256_maddubs_epi16(_mm256_unpacklo_epi8(d1, d2), by10), _mm256_mullo_epi16(_mm256_maddubs_epi16(_mm256_unpacklo_epi8(d3, d4), by10), by100));
+            V hi = _mm256_add_epi16(_mm256_maddubs_epi16(_mm256_unpackhi_epi8(d1, d2), by10), _mm256_mullo_epi16(_mm256_maddubs_epi16(_mm256_unpackhi_epi8(d3, d4), by10), by100));
+            uint16_t values[16 + 8];
+            uint8_t *to = pack2((uint8_t *)values, _mm256_castsi256_si128(lo), ends & 0xFF);
+            to = pack2(to, _mm256_castsi256_si128(hi), ends >> 8 & 0xFF);
+            to = pack2(to, _mm256_extracti128_si256(lo, 1), ends >> 16 & 0xFF);
+            pack2(to, _mm256_extracti128_si256(hi, 1), ends >> 24);
+            V small = _mm256_cmpgt_epi16(_mm256_set1_epi16(_PY_NSMALLPOSINTS), load32(values));
+            if (LIKELY((~(uint32_t)_mm256_movemask_epi8(small) & low_bits(2 * n)) == 0)) {
+                for (int i = 0; i < 16; i += 4) {       /* the shared small ints are in one array */
+                    V index = _mm256_cvtepu16_epi64(_mm_loadl_epi64((const __m128i *)(values + i)));
+                    store32(vp + i, _mm256_add_epi64(_mm256_set1_epi64x((long long)(uintptr_t)small_int(0)), _mm256_slli_epi64(index, 5)));
+                }
+                vp += n;
+            }
+            else {
+                for (uint32_t i = 0; i < n; i++) {
+                    if (UNLIKELY((*vp = new_int(values[i], 0)) == NULL)) {
+                        goto no_memory;
+                    }
+                    vp++;
+                }
+            }
+        }
+        else {
+            uint8_t text[8 + 32];       /* the digits, as numbers */
+            _mm_storel_epi64((__m128i *)text, _mm_setzero_si128());
+            store32(text + 8, d);
+            for (; ends != 0; ends &= ends - 1, first &= first - 1) {
+                uint32_t from = ctz32(first), to = ctz32(ends), drop = 64 - 8 * (to - from);
+                uint64_t x = load_u64(text + to) >> drop << drop;       /* 8 digits, the first of them 0 */
+                x = x * 10 + (x >> 8);
+                x = ((x & 0x000000FF000000FFull) * 0x000F424000000064ull + (x >> 16 & 0x000000FF000000FFull) * 0x0000271000000001ull) >> 32;
+                if (UNLIKELY((*vp = new_int((uint32_t)x, signs << 1 >> from & 1)) == NULL)) {
+                    goto no_memory;
+                }
+                vp++;
+            }
+        }
+        at = p += last;
+        if (*p != ',' || (gap && p[1] != ' ')) {
+            break;
+        }
+        p += 1 + gap;
+        least = 1;
+    }
+    ps->top = vp;
+    return at;
+no_memory:
+    ps->top = vp;
+    return NULL;
+}
+
+_Static_assert(sizeof(PyLongObject) == 32, "see small_int() in int_run()");
+
+/* The same for true, false and null.  Here the blocks simply follow each other, so none has to wait for the one before;
+   what reaches from one into the next is carried over. */
+NOINLINE const uint8_t *literal_run(Parser *ps, const uint8_t *p, PyObject **vp, uint32_t gap)
+{
+    const uint8_t *at = p;
+    const V none = _mm256_set1_epi64x((long long)(uintptr_t)Py_None), yes = _mm256_set1_epi64x((long long)(uintptr_t)Py_True), no = _mm256_set1_epi64x((long long)(uintptr_t)Py_False);
+    uint64_t trues = 0, nulls = 0, falses = 0, starts = 1, blanks = 0;  /* where they have to end or begin; the lower half is for this block */
+#define IS(k, c) _mm256_cmpeq_epi8(v##k, _mm256_set1_epi8(c))
+    for (int more = 1; more && G.values_end - vp > 8; p += 32) {
+        V v0 = load32(p), v1 = load32(p + 1), v2 = load32(p + 2), v3 = load32(p + 3), v4 = load32(p + 4);
+        V is_true = _mm256_and_si256(_mm256_and_si256(IS(0, 't'), IS(1, 'r')), _mm256_and_si256(IS(2, 'u'), IS(3, 'e')));
+        V is_null = _mm256_and_si256(_mm256_and_si256(IS(0, 'n'), IS(1, 'u')), _mm256_and_si256(IS(2, 'l'), IS(3, 'l')));
+        V is_false = _mm256_and_si256(_mm256_and_si256(IS(0, 'f'), IS(1, 'a')), _mm256_and_si256(_mm256_and_si256(IS(2, 'l'), IS(3, 's')), IS(4, 'e')));
+        uint64_t t = (uint32_t)_mm256_movemask_epi8(is_true), n = (uint32_t)_mm256_movemask_epi8(is_null), f = (uint32_t)_mm256_movemask_epi8(is_false);
+        uint64_t commas = eq_mask(v0, _mm256_set1_epi8(',')), closing = eq_mask(v0, _mm256_set1_epi8(']'));
+        trues = trues >> 32 | t << 4;
+        nulls = nulls >> 32 | n << 4;
+        falses = falses >> 32 | f << 5;
+        starts = starts >> (at == p ? 0 : 32) | commas << (1 + gap);
+        blanks = blanks >> 32 | commas << 1;
+        uint64_t ends = trues | nulls | falses;
+        /* where something else is than there has to be: a separator behind each of them, and the next one behind that */
+        uint32_t wrong = (uint32_t)((commas | closing) ^ ends) | (uint32_t)(starts & ~(t | n | f)) | (gap ? (uint32_t)blanks & ~eq_mask(v0, _mm256_set1_epi8(' ')) : 0);
+        uint32_t valid = (uint32_t)ends;
+        if (UNLIKELY((wrong | closing) != 0)) {
+            valid &= wrong != 0 ? (wrong & (0 - wrong)) - 1 : 0xFFFFFFFFu;
+            closing &= valid;
+            valid &= (uint32_t)(closing ^ (closing - 1));       /* nothing after the end of the list */
+            more = 0;
+            if (valid == 0) {
+                break;
+            }
+        }
+        /* at most 8 of them end in a block.  All three objects are immortal. */
+        V which_true = _mm256_set1_epi64x(_pext_u32((uint32_t)trues, valid)), which_null = _mm256_set1_epi64x(_pext_u32((uint32_t)nulls, valid));
+        V bits = _mm256_setr_epi64x(1, 2, 4, 8);
+        for (int i = 0; i < 8; i += 4) {
+            V x = _mm256_blendv_epi8(no, none, _mm256_cmpeq_epi64(_mm256_and_si256(which_null, bits), bits));
+            store32(vp + i, _mm256_blendv_epi8(x, yes, _mm256_cmpeq_epi64(_mm256_and_si256(which_true, bits), bits)));
+            bits = _mm256_slli_epi64(bits, 4);
+        }
+        vp += (uint32_t)_mm_popcnt_u32(valid);
+        at = p + (63 - clz64(valid));
+    }
+#undef IS
+    ps->top = vp;
+    return at;
 }
 
 /* ---------------------------------------------------------------- containers */
@@ -3456,7 +3741,7 @@ static void flush_layouts(void)
         G.patience *= 2;
     }
     G.flush_pending = 0;
-    G.root_hint = G.no_hint = DICTIONARY.child = (Hint){&END_NODE, NULL};
+    G.root_hint = G.no_hint = DICTIONARY.child = (Hint){&END_NODE, NULL, 0, 0, 0};
     memset(TRANS, 0, sizeof(TRANS));
     memset(TRANS_FILTER, 0, sizeof(TRANS_FILTER));
     memset(SEEN, 0, sizeof(SEEN));
@@ -3978,12 +4263,12 @@ static const uint32_t LITERAL_TEXT[4] = {0x65736C61u, 0x6C6C756Eu, 0x65757274u, 
     case '-': case '0': case '1': case '2': case '3': case '4':           \
     case '5': case '6': case '7': case '8': case '9'
 
-#define SCALAR_CASES                                                      \
+#define SCALAR_CASES(HINT)                                                \
     case '"':                                                             \
-        obj = parse_string(ps, &p);                                       \
+        obj = parse_string(ps, &p, HINT);                                 \
         break;                                                            \
     DIGIT_CASES:                                                          \
-        obj = parse_number(ps, &p);                                       \
+        obj = parse_number(ps, &p, NULL);                                 \
         break
 
 /* true, false and null in objects: one path for all three, as it is often hard to predict which of them it is. */
@@ -3996,10 +4281,28 @@ static const uint32_t LITERAL_TEXT[4] = {0x65736C61u, 0x6C6C756Eu, 0x65757274u, 
         break;                                                            \
     }
 
+/* In a list, see now and then whether only such values follow.  If so, literal_run() has read the next ones. */
+#define TRY_LITERALS()                                                    \
+    do {                                                                  \
+        if (UNLIKELY(--literals == 0)) {                                  \
+            if (fp->ws_len == 0 || (fp->ws_len == 1 && *fp->ws == ' ')) { \
+                const uint8_t *q = literal_run(ps, p, vp, fp->ws_len);    \
+                if (LIKELY(q != p)) {                                     \
+                    vp = ps->top;                                         \
+                    p = q;                                                \
+                    literals = 1; literal_pause = 4;                      \
+                    goto array_next;                                      \
+                }                                                         \
+            }                                                             \
+            literals = literal_pause = literal_pause < 64 ? literal_pause * 2 : 64; \
+        }                                                                 \
+    } while (0)
+
 /* The same in arrays, where many of them may follow each other.  Now the CPU should guess the length and go on, not
    wait for it. */
 #define LITERAL_CASES_IN_ARRAY                                            \
     case 't': case 'n': {                                                 \
+        TRY_LITERALS();                                                   \
         uint32_t which = *p >> 3 & 3;                                     \
         if (UNLIKELY(load_u32(p) != LITERAL_TEXT[which])) goto bad_value; \
         p += 4;                                                           \
@@ -4007,6 +4310,7 @@ static const uint32_t LITERAL_TEXT[4] = {0x65736C61u, 0x6C6C756Eu, 0x65757274u, 
         break;                                                            \
     }                                                                     \
     case 'f':                                                             \
+        TRY_LITERALS();                                                   \
         if (UNLIKELY(load_u32(p + 1) != LITERAL_TEXT[0])) goto bad_value; \
         p += 5;                                                           \
         obj = G.literal[0];                                               \
@@ -4022,11 +4326,13 @@ static PyObject *parse(Parser *ps)
     Node *nx;                       /* the key expected next */
     Hint *hint = &G.root_hint;
     PyObject *obj;
+    uint32_t ints = 0, wait = 3, first_wait = 3, pause = 4;     /* so many integers in a list before the next try with int_run() */
+    uint32_t literals = 2, literal_pause = 4;                   /* and so many of true, false and null for literal_run() */
 
     switch (*p) {
     case '{': goto open_object;
     case '[': goto open_array;
-    SCALAR_CASES;
+    SCALAR_CASES(NULL);
     LITERAL_CASES
     default: goto bad_value;
     }
@@ -4113,7 +4419,7 @@ key_miss: {
 
 object_value:
     switch (*p) {
-    SCALAR_CASES;
+    SCALAR_CASES(LIKELY(node != &GENERIC) ? &node->child : fp->key_hint);
     LITERAL_CASES
     case '{':
         fp->node = node;
@@ -4178,6 +4484,8 @@ open_array:
     fp->kind = ARRAY;
     fp->base = (size_t)(vp - G.values);
     fp->hint = hint;
+    ints = 0;
+    wait = first_wait;
     AFTER_OPEN();
     if (UNLIKELY(*p == ']')) {
         fp--;
@@ -4186,7 +4494,30 @@ open_array:
 
 array_value:
     switch (*p) {
-    SCALAR_CASES;
+    case '"':
+        obj = parse_string(ps, &p, fp->hint);
+        break;
+    DIGIT_CASES:
+        if (UNLIKELY(ints >= wait)) {       /* now and then, see whether this is a list of integers */
+            ints = 0;
+            if (short_integer(p) && (fp->ws_len == 0 || (fp->ws_len == 1 && *fp->ws == ' '))) {
+                const uint8_t *q = int_run(ps, p, vp, fp->ws_len);
+                if (LIKELY(q != p)) {
+                    vp = ps->top;
+                    if (UNLIKELY(q == NULL)) {
+                        goto failed;
+                    }
+                    p = q;
+                    first_wait = 0;         /* the next list probably is one too */
+                    wait = pause = 4;
+                    goto array_next;
+                }
+            }
+            wait = pause = pause < 64 ? pause * 2 : 64;
+            first_wait = 3;
+        }
+        obj = parse_number(ps, &p, &ints);
+        break;
     LITERAL_CASES_IN_ARRAY;
     case '{':
         hint = fp->hint;
@@ -4368,6 +4699,10 @@ static void forget_strings(void)
     for (size_t i = 1; i < (1 << SMALLSTR_BITS); i++) {     /* number 0 is the empty string */
         SMALL[i].text = 0;
         Py_CLEAR(SMALL[i].str);
+    }
+    for (size_t i = 0; i < (1 << KNOWN_BITS); i++) {
+        KNOWN_TEXT[i][0] = 0;
+        Py_CLEAR(KNOWN_STR[i]);
     }
 }
 
